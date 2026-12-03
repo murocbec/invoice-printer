@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# PyInstaller
+build/
+dist/
+*.manifest
+
+# 程序运行产物
+错误日志.txt
+
+# 系统
+.DS_Store
+Thumbs.db
