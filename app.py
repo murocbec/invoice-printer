@@ -60,6 +60,7 @@ class App:
         self.items = []
         self._preview_job = None
         self._page_index = 0
+        self._printing = False   # 正在发送/等待打印，用于防止连点重复提交
 
         root.title(f"{APP_NAME} · A4 一页两张")
         root.geometry("1000x760")
@@ -176,13 +177,16 @@ class App:
         bottom.grid(row=2, column=0, columnspan=2, sticky="ew")
 
         ttk.Label(bottom, text="打印机").pack(side="left")
-        self.printer_cb = ttk.Combobox(bottom, textvariable=self.printer_var, width=34, state="readonly")
+        self.printer_cb = ttk.Combobox(bottom, textvariable=self.printer_var, width=30, state="readonly")
         self.printer_cb.pack(side="left", padx=(6, 10))
         self.printer_cb["values"] = printer.available_printers() or [self.printer_var.get()]
         ttk.Button(bottom, text="刷新", width=6, command=self.reload_printers).pack(side="left")
+        ttk.Button(bottom, text="队列", width=6,
+                   command=self.show_queue).pack(side="left", padx=(6, 0))
 
         ttk.Button(bottom, text="导出 PDF", command=self.export_pdf).pack(side="right")
-        ttk.Button(bottom, text="打印", command=self.do_print).pack(side="right", padx=(0, 8))
+        self.print_btn = ttk.Button(bottom, text="打印", command=self.do_print)
+        self.print_btn.pack(side="right", padx=(0, 8))
 
         ttk.Label(root, textvariable=self.status_var, anchor="w",
                   padding=(14, 0, 14, 8), foreground="#555").grid(
@@ -407,20 +411,149 @@ class App:
         finally:
             self.root.config(cursor="")
 
+    # ------------------------------------------------------------------ 打印
+
+    def _set_printing(self, busy: bool, text: str = ""):
+        self._printing = busy
+        try:
+            self.print_btn.configure(state="disabled" if busy else "normal")
+        except Exception:
+            pass
+        if text:
+            self.status_var.set(text)
+        self.root.config(cursor="watch" if busy else "")
+
     def do_print(self):
+        if self._printing:
+            return
         pages = self._build_pages()
         if pages is None:
             return
+
+        name = (self.printer_var.get() or "").strip()
+        if not name or name.startswith(("（", "(")):
+            messagebox.showwarning(APP_NAME, "没有检测到打印机。\n\n请点「刷新」重新扫描，"
+                                             "或改用「导出 PDF」再用系统阅读器打印。")
+            return
+
+        # 发出去之前先体检：队列是否已堆积、打印机是否被停用
+        health = printer.printer_health(name)
+        note = ""
+        if health["state"]:
+            note = f"\n\n打印机当前状态：{health['state']}"
+        if health["pending"]:
+            ans = messagebox.askyesnocancel(
+                "队列里还有任务",
+                f"这台打印机还有 {health['pending']} 个任务没有完成，"
+                f"说明之前的打印可能没出来。{note}\n\n"
+                "是：清空队列，再打印这一份\n"
+                "否：新的任务排在它们后面一起打\n"
+                "取消：什么都不做（先去看打印机）",
+            )
+            if ans is None:
+                self.status_var.set("已取消打印")
+                return
+            if ans:
+                n = printer.cancel_jobs(name)
+                self.status_var.set(f"已清空 {n} 个旧任务，正在重新发送…")
+        elif health["disabled"]:
+            if not messagebox.askyesno(
+                "打印机已停用",
+                f"系统里这台打印机处于停用状态。{note}\n\n仍要尝试发送吗？",
+            ):
+                self.status_var.set("已取消打印")
+                return
+
+        self._set_printing(True, f"正在发送 {len(pages)} 页…")
+        self.root.update_idletasks()
         try:
-            printer.print_pages(pages, self.printer_var.get(), job_name="发票打印",
-                                dpi=self.dpi_var.get() or 300)
-            self.status_var.set(f"已发送 {len(pages)} 页到打印机：{self.printer_var.get()}")
+            job = printer.print_pages(pages, name, job_name="发票打印",
+                                      dpi=self.dpi_var.get() or 300)
         except Exception as e:
+            self._set_printing(False, "发送失败")
             if messagebox.askyesno("无法直接打印",
                                    f"{e}\n\n要改为导出 PDF 再自行打印吗？"):
                 self.export_pdf()
-            else:
-                self.status_var.set("打印已取消")
+            return
+
+        short = job.rsplit("-", 1)[-1] if job else ""
+        self._set_printing(True, f"已发送 {len(pages)} 页（任务 {short or '—'}），等待打印机接收…")
+        self.root.after(800, self._watch_job, job, name, 0, len(pages), False)
+
+    def _watch_job(self, job_id: str, name: str, ticks: int, page_count: int, seen: bool = False):
+        """跟踪任务：真出纸了才说成功，卡住就提示，不再假装「已发送」。
+
+        纯 root.after 轮询，不开线程 —— Tk 不是线程安全的，跨线程调 after 会崩。
+        """
+        if not job_id:                      # Windows 拿不到任务号，如实说明
+            self._set_printing(False, f"已发送 {page_count} 页，请在系统打印队列查看进度")
+            return
+        try:
+            in_queue = job_id in printer.pending_jobs(name)
+        except Exception as e:
+            self._set_printing(False, f"已发送 {page_count} 页（状态查询失败：{e}）")
+            return
+
+        if not in_queue:
+            if seen:                        # 之前见过，现在没了 = 打完了
+                self._set_printing(False, f"已发送 {page_count} 页，任务已完成")
+            else:                           # 首次查询就没见着，不能断言已完成
+                self._set_printing(False, f"已发送 {page_count} 页，未在队列中停留（已直接送往打印机）")
+            return
+
+        text = ""
+        try:
+            text = printer.job_text(job_id)
+        except Exception:
+            pass
+
+        if ticks >= 8:                      # 约 10 秒还没被打印机取走
+            self._print_stuck(job_id, name, text)
+            return
+
+        self.status_var.set(f"排队中 · {text or '等待打印机接收'}")
+        self.root.after(1200, self._watch_job, job_id, name, ticks + 1, page_count, True)
+
+    def _print_stuck(self, job_id: str, name: str, text: str):
+        self._set_printing(False, "打印机没有响应，任务仍在队列中")
+        detail = f"\n\n系统给出的状态：{text}" if text else ""
+        if messagebox.askyesno(
+            "打印机没有响应",
+            f"任务已经进入系统打印队列，但打印机一直没来取。{detail}\n\n"
+            "常见原因：打印机休眠 / 缺纸 / 卡纸 / 脱机，或者网络断了。\n\n"
+            "要取消这个任务吗？\n"
+            "选「是」：取消它，去检查打印机\n"
+            "选「否」：保留，打印机恢复后会自动打出来",
+        ):
+            printer.cancel_jobs(name, only_stuck=True)
+            self.status_var.set("已取消排队中的任务")
+
+    def show_queue(self):
+        name = (self.printer_var.get() or "").strip()
+        jobs = printer.pending_jobs(name)
+        win = tk.Toplevel(self.root)
+        win.title("打印队列")
+        win.transient(self.root)
+        win.geometry("640x320")
+
+        ttk.Label(win, padding=(12, 10, 12, 0),
+                  text=f"{name or '（未选择打印机）'}：{len(jobs)} 个任务").pack(anchor="w")
+        box = tk.Listbox(win, font=(UI_FONT, 12))
+        box.pack(fill="both", expand=True, padx=12, pady=8)
+        for j in jobs:
+            box.insert("end", f"{j}    {printer.job_text(j)}")
+
+        bar = ttk.Frame(win, padding=(12, 0, 12, 12))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="关闭", command=win.destroy).pack(side="right")
+        if jobs:
+            def clear_all():
+                if messagebox.askyesno("清空队列", f"取消全部 {len(jobs)} 个任务？", parent=win):
+                    printer.cancel_jobs(name)
+                    win.destroy()
+                    self.status_var.set("已清空打印队列")
+
+            ttk.Button(bar, text="取消全部任务", command=clear_all).pack(side="right", padx=(0, 8))
 
     def export_pdf(self):
         pages = self._build_pages()

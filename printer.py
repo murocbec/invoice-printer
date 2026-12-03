@@ -10,10 +10,12 @@ macOS   : 生成临时 PDF 交给 CUPS 的 lp 命令，A4 + 适页，不装任�
 from __future__ import annotations
 
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
-from typing import List, Sequence
+from typing import List, Optional, Sequence
 
 IS_WINDOWS = sys.platform.startswith("win")
 IS_MAC = sys.platform == "darwin"
@@ -36,7 +38,22 @@ except Exception:  # pywin32 未安装或版本异常
 # 打印机列表
 # --------------------------------------------------------------------------- #
 
+def _tool(name: str) -> str:
+    """
+    找系统命令的绝对路径。
+
+    打成 .app 后从访达启动，PATH 只有 /usr/bin:/bin:/usr/sbin:/sbin 这种极简值，
+    依赖 PATH 找 lp/lpstat 有风险，这里显式定位。
+    """
+    for cand in (shutil.which(name), f"/usr/bin/{name}", f"/usr/sbin/{name}"):
+        if cand and os.path.exists(cand):
+            return cand
+    return name
+
+
 def _cups(cmd: List[str], timeout: float = 10.0) -> subprocess.CompletedProcess:
+    if cmd and "/" not in cmd[0]:
+        cmd = [_tool(cmd[0])] + cmd[1:]
     env = dict(os.environ, LC_ALL="C", LANG="C")  # 尽量拿英文输出，少点本地化解析坑
     return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=env)
 
@@ -94,6 +111,126 @@ def default_printer() -> str:
 
 
 # --------------------------------------------------------------------------- #
+# 队列与状态（用于「点了没反应」这类问题的自检）
+#
+# 注意：macOS 的 lp/lpstat 走的是 CoreFoundation 本地化，设 LC_ALL=C 也仍然是中文，
+# 所以关键字要中英双写。凡是拿不准的地方一律按「结构」判断（任务在不在队列里），
+# 不依赖文案。
+# --------------------------------------------------------------------------- #
+
+# 「请求id是 NAME-9（1个文件）」/「request id is NAME-9 (1 file(s))」
+_JOB_ID_RE = re.compile(r"([^\s()（）]+?-\d+)")
+
+
+def pending_jobs(printer_name: str = "") -> List[str]:
+    """排队中（含正在打印）的任务 id，按队列顺序。"""
+    if HAS_WIN32:
+        return []
+    try:
+        cmd = ["lpstat", "-o"] + ([printer_name] if printer_name else [])
+        r = _cups(cmd)
+        if r.returncode != 0:
+            return []
+        jobs = []
+        for line in r.stdout.splitlines():
+            parts = line.split()
+            if parts and "-" in parts[0]:
+                jobs.append(parts[0])
+        return jobs
+    except Exception:
+        return []
+
+
+def job_text(job_id: str) -> str:
+    """任务的原始状态文字，例如「正在查找打印机。」拿不到时返回空串。"""
+    if HAS_WIN32 or not job_id:
+        return ""
+    try:
+        r = _cups(["lpstat", "-l", "-o"])
+        if r.returncode != 0:
+            return ""
+        lines = r.stdout.splitlines()
+        for i, line in enumerate(lines):
+            if line.split() and line.split()[0] == job_id:
+                for sub in lines[i + 1:]:
+                    if sub.startswith((" ", "\t")):
+                        txt = sub.strip()
+                        for head in ("状态：", "状态:", "Status:"):
+                            if txt.startswith(head):
+                                return txt[len(head):].strip()
+                return ""
+    except Exception:
+        pass
+    return ""
+
+
+def printer_health(printer_name: str = "") -> dict:
+    """
+    {"exists","accepting","disabled","state","pending"} —— 打印前的体检结果。
+    只做只读查询，不会影响队列。
+    """
+    health = {"exists": False, "accepting": True, "disabled": False,
+              "state": "", "pending": 0}
+    if HAS_WIN32 or not printer_name:
+        health["pending"] = len(pending_jobs(printer_name))
+        return health
+    health["pending"] = len(pending_jobs(printer_name))
+    try:
+        r = _cups(["lpstat", "-p", printer_name])
+        if r.returncode != 0:
+            return health
+        health["exists"] = True
+        out = r.stdout
+        health["disabled"] = ("已停用" in out) or ("disabled" in out.lower())
+        # 首行形如「打印机<名称>闲置，启用时间始于…」/「打印机<名称>现在正在打印<名称>-4，…」
+        # 次行才是原因，如「正在查找打印机。」
+        head = out.splitlines()[0] if out.strip() else ""
+        tail = ""
+        for line in out.splitlines()[1:]:
+            s = line.strip()
+            if s:
+                tail = s
+                break
+        body = head
+        for prefix in ("打印机", "printer "):
+            if body.startswith(prefix):
+                body = body[len(prefix):]
+                break
+        if body.startswith(printer_name):
+            body = body[len(printer_name):]
+        for sep in ("，启用时间", ", enabled since", "启用时间"):
+            if sep in body:
+                body = body.split(sep, 1)[0]
+        body = body.strip(" ，,")
+        health["state"] = " ".join(x for x in (body, tail) if x).strip()
+        a = _cups(["lpstat", "-a", printer_name])
+        if a.returncode == 0:
+            txt = a.stdout
+            if "未接受请求" in txt or "not accepting" in txt.lower():
+                health["accepting"] = False
+    except Exception:
+        pass
+    return health
+
+
+def cancel_jobs(printer_name: str = "", only_stuck: bool = False) -> int:
+    """取消该打印机队列中的任务，返回取消的条数。only_stuck 时只取消非打印中的。"""
+    jobs = pending_jobs(printer_name)
+    if not jobs:
+        return 0
+    if only_stuck:
+        jobs = [j for j in jobs if "打印" not in job_text(j) and "printing" not in job_text(j).lower()]
+    n = 0
+    for j in jobs:
+        try:
+            if _cups(["cancel", j]).returncode == 0:
+                n += 1
+        except Exception:
+            pass
+    return n
+
+
+# --------------------------------------------------------------------------- #
 # 打印
 # --------------------------------------------------------------------------- #
 
@@ -102,10 +239,10 @@ def print_pages(
     printer_name: str = "",
     job_name: str = "发票打印",
     dpi: int = 300,
-) -> None:
+) -> Optional[str]:
     """
     打印若干页 RGB 位图。每页等比缩放并居中，纸张固定 A4。
-    抽象出的 printer_name 为空时使用系统默认打印机。
+    返回任务 id（拿不到时为 None），便于调用方跟踪是否真的打出来了。
     """
     if not pages:
         raise ValueError("没有可打印的页面。")
@@ -116,10 +253,10 @@ def print_pages(
 
     if HAS_WIN32:
         _print_windows(pages, name, job_name)
-    elif IS_MAC or IS_LINUX:
-        _print_cups(pages, name, job_name, dpi)
-    else:
-        raise RuntimeError("当前系统不支持直接打印，请改用「导出 PDF」。")
+        return None
+    if IS_MAC or IS_LINUX:
+        return _print_cups(pages, name, job_name, dpi)
+    raise RuntimeError("当前系统不支持直接打印，请改用「导出 PDF」。")
 
 
 def _print_windows(pages: Sequence, printer_name: str, job_name: str) -> None:
@@ -154,8 +291,12 @@ def _print_windows(pages: Sequence, printer_name: str, job_name: str) -> None:
             pass
 
 
-def _print_cups(pages: Sequence, printer_name: str, job_name: str, dpi: int) -> None:
-    """写临时 PDF，用 lp 交给 CUPS。PDF 本身是 A4，配 fit-to-page 避免被非打印区裁掉。"""
+def _print_cups(pages: Sequence, printer_name: str, job_name: str, dpi: int) -> Optional[str]:
+    """写临时 PDF，用 lp 交给 CUPS。PDF 本身是 A4，配 fit-to-page 避免被非打印区裁掉。
+
+    返回任务 id。注意 lp 返回 0 只代表「任务已入队」，不代表打印机收到，
+    是否真的出纸要用 pending_jobs()/job_text() 跟踪。
+    """
     name = printer_name or default_printer()
     fd, path = tempfile.mkstemp(suffix=".pdf", prefix="invoice_")
     os.close(fd)
@@ -176,6 +317,9 @@ def _print_cups(pages: Sequence, printer_name: str, job_name: str, dpi: int) -> 
         if r.returncode != 0:
             msg = (r.stderr or r.stdout or "").strip() or f"lp 返回码 {r.returncode}"
             raise RuntimeError(msg)
+
+        m = _JOB_ID_RE.findall((r.stdout or "") + " " + (r.stderr or ""))
+        return m[-1] if m else None
     finally:
         try:
             os.remove(path)
