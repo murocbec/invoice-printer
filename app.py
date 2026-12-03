@@ -19,6 +19,9 @@ import printer
 
 APP_NAME = "发票打印助手"
 
+# 界面字体：Windows 用微软雅黑，macOS 用苹方
+UI_FONT = "PingFang SC" if sys.platform == "darwin" else "Microsoft YaHei UI"
+
 # 拖拽支持（可选依赖，缺了也能用「添加图片」按钮）
 try:
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -327,7 +330,7 @@ class App:
             self.canvas.create_text(cw // 2, ch // 2,
                                     text="把发票图片或 PDF 拖到这里\n\nPDF 会按页自动拆开，白边自动裁掉",
                                     fill="#9a9a9a", justify="center",
-                                    font=("Microsoft YaHei UI", 12))
+                                    font=(UI_FONT, 12))
             self.page_var.set("0 / 0")
             return
 
@@ -409,7 +412,8 @@ class App:
         if pages is None:
             return
         try:
-            printer.print_pages(pages, self.printer_var.get(), job_name="发票打印")
+            printer.print_pages(pages, self.printer_var.get(), job_name="发票打印",
+                                dpi=self.dpi_var.get() or 300)
             self.status_var.set(f"已发送 {len(pages)} 页到打印机：{self.printer_var.get()}")
         except Exception as e:
             if messagebox.askyesno("无法直接打印",
@@ -459,10 +463,13 @@ def main():
             pass
 
     root = TkinterDnD.Tk() if HAS_DND else tk.Tk()
-    try:
-        ttk.Style(root).theme_use("vista")
-    except Exception:
-        pass
+    # Windows 用 vista 主题，macOS 用原生 aqua（默认即是，失败也无妨）
+    for theme in (("vista", "winnative") if sys.platform.startswith("win") else ("aqua",)):
+        try:
+            ttk.Style(root).theme_use(theme)
+            break
+        except Exception:
+            continue
     App(root)
     root.mainloop()
 

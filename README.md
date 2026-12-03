@@ -12,9 +12,9 @@
 
 ---
 
-## 一、怎么拿到 exe
+## 一、怎么拿到可执行文件
 
-**我这边在 macOS 上无法直接编译 Windows exe**（PyInstaller 不支持跨平台编译），所以提供两条路，都很快：
+Windows 出 `.exe`（单文件），macOS 出 `.app`。PyInstaller 只能在本平台编译，所以两个平台各有两条路。
 
 ### 路线 A：在 Windows 上双击打包（推荐，约 3 分钟）
 
@@ -34,6 +34,30 @@
 3. 构建完成后，在该次运行的 **Artifacts** 里下载 `invoice-printer-windows.zip`，解压即得 exe
 
 若文件夹放在仓库子目录（比如 `invoice-printer/`），把 workflow 里三处 `run:` 加上 `working-directory: invoice-printer` 即可。
+
+
+### macOS
+
+**路线 A：本机打包（推荐，约 1 分钟）**
+
+```sh
+sh build_mac.sh
+```
+
+要求装过 Python 3.10+（macOS 自带的 python3 若缺 tkinter，用 `brew install python-tk` 补）。
+产物在 `dist/发票打印助手.app`，直接双击即可。
+
+**路线 B：云端打包**
+推送到 GitHub 后 `build-macos.yml` 自动执行，在 Actions 里下载 `invoice-printer-macos`。
+
+> 云端下来的包没有代码签名，浏览器下载后会被 Gatekeeper 拦住。
+> 右键点应用 →「打开」，或执行一次：
+> `xattr -dr com.apple.quarantine 发票打印助手.app`
+> 本机自己打包的没有这个限制。
+
+**mac 上的打印方式**和 Windows 不同：生成标准 A4 PDF 后交给系统打印队列（`lp`），
+纸张固定 A4、自动适页，不需要装任何阅读器。
+
 
 ---
 
@@ -84,10 +108,13 @@
 ├── core.py             # 排版核心：缩放、分页、PDF 输出（纯逻辑，可单测）
 ├── printer.py          # Windows 打印：win32print + ImageWin，直接送打印机
 ├── requirements.txt
-├── app.spec            # PyInstaller 配置（单文件、无控制台）
-├── build.bat           # 一键打包
+├── app.spec            # PyInstaller 配置（Windows，单文件）
+├── app_mac.spec        # PyInstaller 配置（macOS，.app）
+├── build.bat           # Windows 一键打包
+├── build_mac.sh        # macOS 一键打包
 ├── run_dev.bat         # 不打包直接运行
-├── .github/workflows/build.yml
+├── .github/workflows/build.yml        # Windows 云端构建
+├── .github/workflows/build-macos.yml  # macOS 云端构建
 └── 示例_排版效果.pdf    # 用假发票跑出来的效果样张
 ```
 
@@ -98,6 +125,9 @@
 
 **点打印报错？**
 多半是没检测到打印机或驱动异常，程序会问你要不要改为导出 PDF —— 选「是」，用系统 PDF 阅读器 Ctrl+P 一样能打。
+
+**macOS 提示「无法验证开发者」？**
+应用没有代码签名。右键点应用 →「打开」→ 再点「打开」即可；或执行 `xattr -dr com.apple.quarantine 发票打印助手.app`。
 
 **杀毒软件报毒 / 提示未知发布者？**
 PyInstaller 单文件包的常见误报，代码全在这里可以自己审。介意的话改用「导出 PDF」路线，或自己装 Python 用 `run_dev.bat`。
