@@ -5,6 +5,12 @@ from PyInstaller.utils.hooks import collect_all
 
 datas, binaries, hiddenimports = collect_all("tkinterdnd2")
 
+# pypdfium2 带二进制（pdfium 动态库），必须一起收进去
+_d, _b, _h = collect_all("pypdfium2")
+datas += _d
+binaries += _b
+hiddenimports += _h
+
 a = Analysis(
     ["app.py"],
     pathex=[],

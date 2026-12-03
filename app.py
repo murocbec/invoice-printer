@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-发票打印助手 —— 拖入图片，自动排成 A4 一页两张，带页边距，可直接打印。
+发票打印助手 —— 拖入图片或 PDF，自动排成 A4 一页两张，带页边距，可直接打印。
 
 主程序。打包命令见 build.bat / README.md。
 """
@@ -18,7 +18,6 @@ import core
 import printer
 
 APP_NAME = "发票打印助手"
-IMG_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")
 
 # 拖拽支持（可选依赖，缺了也能用「添加图片」按钮）
 try:
@@ -54,8 +53,8 @@ def parse_drop_data(data: str):
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.images = []      # List[PIL.Image]
-        self.paths = []       # List[str]
+        # 每项：{path, label, image}
+        self.items = []
         self._preview_job = None
         self._page_index = 0
 
@@ -79,7 +78,7 @@ class App:
         self.cutline_var = tk.BooleanVar(value=False)
         self.dpi_var = tk.IntVar(value=300)
         self.printer_var = tk.StringVar(value=printer.default_printer() or "（未检测到打印机）")
-        self.status_var = tk.StringVar(value="把图片拖进窗口，或点「添加图片」")
+        self.status_var = tk.StringVar(value="把发票图片或 PDF 拖进窗口，或点「添加文件」")
         self.page_var = tk.StringVar(value="0 / 0")
 
     # ------------------------------------------------------------------ 界面
@@ -94,7 +93,7 @@ class App:
         bar = ttk.Frame(root, padding=(12, 10, 12, 6))
         bar.grid(row=0, column=0, columnspan=2, sticky="ew")
 
-        ttk.Button(bar, text="添加图片", command=self.add_files).pack(side="left")
+        ttk.Button(bar, text="添加文件", command=self.add_files).pack(side="left")
         ttk.Button(bar, text="移除选中", command=self.remove_selected).pack(side="left", padx=(6, 0))
         ttk.Button(bar, text="清空", command=self.clear_all).pack(side="left", padx=(6, 0))
 
@@ -186,13 +185,12 @@ class App:
                   padding=(14, 0, 14, 8), foreground="#555").grid(
             row=3, column=0, columnspan=2, sticky="ew")
 
-        # 参数变了也刷新预览
         for var in (self.margin_var, self.gutter_var):
             var.trace_add("write", lambda *_: self.schedule_preview())
 
     def _setup_dnd(self):
         if not HAS_DND:
-            self.status_var.set("未启用拖拽（缺 tkinterdnd2），请用「添加图片」按钮")
+            self.status_var.set("未启用拖拽（缺 tkinterdnd2），请用「添加文件」按钮")
             return
         try:
             for w in (self.root, self.listbox, self.canvas):
@@ -221,48 +219,68 @@ class App:
             cut_line=bool(self.cutline_var.get()),
         )
 
+    def _images(self):
+        return [it["image"] for it in self.items]
+
     def on_drop(self, event):
-        files = [p for p in parse_drop_data(event.data) if p.lower().endswith(IMG_EXTS)]
+        files = [p for p in parse_drop_data(event.data)
+                 if p.lower().endswith(core.SUPPORTED_EXTS)]
         if not files:
-            self.status_var.set("拖进来的不是支持的图片格式（支持 jpg/png/bmp/tif/webp）")
+            self.status_var.set("不支持的文件类型（支持 jpg/png/bmp/tif/webp 和 pdf）")
             return
-        self.load_paths(files)
+        self.load_files(files)
 
     def add_files(self):
         files = filedialog.askopenfilenames(
-            title="选择发票图片",
-            filetypes=[("图片", " ".join("*" + e for e in IMG_EXTS)), ("所有文件", "*.*")],
+            title="选择发票文件",
+            filetypes=[
+                ("发票文件", "*.pdf *.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp"),
+                ("PDF", "*.pdf"),
+                ("图片", "*.jpg *.jpeg *.png *.bmp *.tif *.tiff *.webp"),
+                ("所有文件", "*.*"),
+            ],
         )
         if files:
-            self.load_paths(list(files))
+            self.load_files(list(files))
 
-    def load_paths(self, files):
+    def load_files(self, files):
         errors = []
-        for p in files:
-            try:
-                self.images.append(core.load_image(p))
-                self.paths.append(p)
-            except Exception as e:
-                errors.append(f"{os.path.basename(p)}: {e}")
+        added = 0
+        self.root.config(cursor="watch")
+        self.status_var.set("正在读取…")
+        self.root.update_idletasks()
+        try:
+            for p in files:
+                try:
+                    for label, img in core.load_documents(p):
+                        self.items.append({
+                            "path": p,
+                            "label": os.path.basename(p),
+                            "sub": label,
+                            "image": img,
+                        })
+                        added += 1
+                except Exception as e:
+                    errors.append(f"{os.path.basename(p)}：{e}")
+        finally:
+            self.root.config(cursor="")
+
         self.refresh_list()
         self.schedule_preview()
-        n = len(self.images)
-        self.status_var.set(f"已加载 {n} 张图片，共 {self._page_count()} 页")
+        self.status_var.set(f"已加载 {len(self.items)} 张（本次 +{added}），共 {self._page_count()} 页")
         if errors:
-            messagebox.showwarning("部分文件无法打开", "\n".join(errors[:8]))
+            messagebox.showwarning("部分文件未能载入", "\n".join(errors[:8]))
 
     def remove_selected(self):
-        sel = list(self.listbox.curselection())
-        for i in reversed(sel):
-            if i < len(self.images):
-                self.images.pop(i)
-                self.paths.pop(i)
+        for i in reversed(list(self.listbox.curselection())):
+            if i < len(self.items):
+                self.items.pop(i)
         self.refresh_list()
-        self.schedule_preview()
+        self._page_index = 0
+        self.render_now()
 
     def clear_all(self):
-        self.images.clear()
-        self.paths.clear()
+        self.items.clear()
         self._page_index = 0
         self.refresh_list()
         self.schedule_preview()
@@ -270,12 +288,15 @@ class App:
 
     def _page_count(self) -> int:
         n = self._layout(300).slots
-        return (len(self.images) + n - 1) // n if self.images else 0
+        return (len(self.items) + n - 1) // n if self.items else 0
 
     def refresh_list(self):
         self.listbox.delete(0, tk.END)
-        for i, p in enumerate(self.paths):
-            self.listbox.insert(tk.END, f"{i + 1:>2}. {os.path.basename(p)}")
+        for i, it in enumerate(self.items):
+            text = f"{i + 1:>2}. {it['label']}"
+            if it.get("sub"):
+                text += f" · {it['sub']}"
+            self.listbox.insert(tk.END, text)
 
     # ------------------------------------------------------------------ 预览
 
@@ -283,6 +304,13 @@ class App:
         if self._preview_job:
             self.root.after_cancel(self._preview_job)
         self._preview_job = self.root.after(220, self._render_preview)
+
+    def render_now(self):
+        """立即重绘，用于删除条目这类需要即时反馈的操作。"""
+        if self._preview_job:
+            self.root.after_cancel(self._preview_job)
+            self._preview_job = None
+        self._render_preview()
 
     def _render_preview(self):
         self._preview_job = None
@@ -295,15 +323,17 @@ class App:
         if ch < 50:
             ch = 608
 
-        if not self.images:
-            self.canvas.create_text(cw // 2, ch // 2, text="把发票图片拖到这里",
-                                    fill="#9a9a9a", font=("Microsoft YaHei UI", 13))
+        if not self.items:
+            self.canvas.create_text(cw // 2, ch // 2,
+                                    text="把发票图片或 PDF 拖到这里\n\nPDF 会按页自动拆开，白边自动裁掉",
+                                    fill="#9a9a9a", justify="center",
+                                    font=("Microsoft YaHei UI", 12))
             self.page_var.set("0 / 0")
             return
 
         try:
             lay = self._layout(110)
-            pages = core.compose(self.images, lay)
+            pages = core.compose(self._images(), lay)
         except Exception as e:
             self.canvas.create_text(cw // 2, ch // 2, text=str(e), fill="#c0392b", width=cw - 40)
             return
@@ -322,8 +352,9 @@ class App:
     def _update_quality_hint(self):
         try:
             lay = self._layout(300)
-            dpis = core.effective_dpis(self.images, lay)
-            widths = [core.printed_width_mm(im, lay) for im in self.images]
+            imgs = self._images()
+            dpis = core.effective_dpis(imgs, lay)
+            widths = [core.printed_width_mm(im, lay) for im in imgs]
         except Exception:
             return
         if not dpis:
@@ -344,12 +375,12 @@ class App:
             level = "偏软，凑近看会糊"
 
         self.status_var.set(
-            f"{len(self.images)} 张 / {self._page_count()} 页 · {size_txt} · "
+            f"{len(self.items)} 张 / {self._page_count()} 页 · {size_txt} · "
             f"最低 {worst:.0f}dpi（{level}）"
         )
 
     def goto_page(self, delta: int):
-        if not self.images:
+        if not self.items:
             return
         total = self._page_count()
         self._page_index = max(0, min(total - 1, self._page_index + delta))
@@ -358,14 +389,15 @@ class App:
     # ------------------------------------------------------------------ 输出
 
     def _build_pages(self):
-        if not self.images:
-            messagebox.showinfo(APP_NAME, "还没有添加图片。")
+        if not self.items:
+            messagebox.showinfo(APP_NAME, "还没有添加文件。")
             return None
         try:
             lay = self._layout(self.dpi_var.get() or 300)
             self.root.config(cursor="watch")
+            self.status_var.set("正在渲染…")
             self.root.update_idletasks()
-            return core.compose(self.images, lay)
+            return core.compose(self._images(), lay)
         except Exception as e:
             messagebox.showerror("排版失败", str(e))
             return None
@@ -380,10 +412,8 @@ class App:
             printer.print_pages(pages, self.printer_var.get(), job_name="发票打印")
             self.status_var.set(f"已发送 {len(pages)} 页到打印机：{self.printer_var.get()}")
         except Exception as e:
-            if messagebox.askyesno(
-                "无法直接打印",
-                f"{e}\n\n要改为导出 PDF 再自行打印吗？",
-            ):
+            if messagebox.askyesno("无法直接打印",
+                                   f"{e}\n\n要改为导出 PDF 再自行打印吗？"):
                 self.export_pdf()
             else:
                 self.status_var.set("打印已取消")
@@ -465,4 +495,3 @@ def _crash_guard():
 
 if __name__ == "__main__":
     _crash_guard()
-

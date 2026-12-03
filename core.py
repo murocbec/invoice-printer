@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import List, Sequence, Tuple
 
@@ -20,6 +21,14 @@ from PIL import Image, ImageDraw, ImageOps
 
 MM_PER_INCH = 25.4
 A4_MM = (210.0, 297.0)
+
+IMG_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")
+PDF_EXTS = (".pdf",)
+SUPPORTED_EXTS = IMG_EXTS + PDF_EXTS
+
+PDF_RENDER_DPI = 300        # PDF 首次渲染精度
+PDF_TARGET_WIDTH = 2400     # 裁白边后若不足这个宽度，按矢量重渲染一次（对付「小票印在大页面上」）
+PDF_MAX_ZOOM = 4.0
 
 # 缩放模式
 FIT_FILL = "fill"      # 等比缩放填满半页（可能放大，模糊程度取决于原图分辨率）
@@ -70,6 +79,108 @@ def load_image(path: str) -> Image.Image:
         raw.load()
         img = ImageOps.exif_transpose(raw)
         return normalize(img)
+
+
+def trim_white_border(img: Image.Image, tol: int = 246, pad_ratio: float = 0.004) -> Image.Image:
+    """
+    裁掉四周纯白边。PDF 页面常有大量留白，不裁的话发票塞进半页会显得很小。
+    带安全阀：当检测到的内容框异常（过小或几乎占满）时原样返回，避免误裁。
+    """
+    if img.width < 8 or img.height < 8:
+        return img
+    gray = img.convert("L")
+    mask = gray.point(lambda v: 255 if v < tol else 0)
+    bbox = mask.getbbox()
+    if not bbox:
+        return img
+
+    w, h = img.size
+    bw, bh = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    if bw < w * 0.15 or bh < h * 0.15:      # 内容太小，可能是噪点，不动
+        return img
+    if bw > w * 0.995 and bh > h * 0.995:   # 本来就没白边
+        return img
+
+    pad = int(min(w, h) * pad_ratio)
+    box = (max(0, bbox[0] - pad), max(0, bbox[1] - pad),
+           min(w, bbox[2] + pad), min(h, bbox[3] + pad))
+    if box == (0, 0, w, h):
+        return img
+    return img.crop(box)
+
+
+# --------------------------------------------------------------------------- #
+# 文档载入（图片 / PDF）
+# --------------------------------------------------------------------------- #
+
+def render_pdf_pages(
+    path: str,
+    render_dpi: float = PDF_RENDER_DPI,
+    target_width_px: int = PDF_TARGET_WIDTH,
+    do_trim: bool = True,
+) -> List[Image.Image]:
+    """
+    把 PDF 每页渲染成位图。PDF 是矢量的：
+    首轮按 300dpi 渲染并裁白边，若裁完宽度仍不足 target_width_px，
+    按需要的倍数重新渲染一次——这样「小票印在大页面上」也能保持清晰。
+    """
+    try:
+        import pypdfium2 as pdfium
+    except ImportError as e:  # pragma: no cover
+        raise RuntimeError("缺少 PDF 组件，请先执行：pip install pypdfium2") from e
+
+    out: List[Image.Image] = []
+    pdf = pdfium.PdfDocument(path)
+    try:
+        for index in range(len(pdf)):
+            page = pdf[index]
+            try:
+                img = _render_page(page, render_dpi)
+                if do_trim:
+                    img = trim_white_border(img)
+                if do_trim and img.width < target_width_px:
+                    factor = min(target_width_px / img.width, PDF_MAX_ZOOM)
+                    bigger = _render_page(page, render_dpi * factor)
+                    img = trim_white_border(bigger)
+            finally:
+                page.close()
+            out.append(img)
+    finally:
+        pdf.close()
+    return out
+
+
+def _render_page(page, dpi: float) -> Image.Image:
+    bitmap = page.render(scale=dpi / 72.0)
+    try:
+        img = bitmap.to_pil()
+    except Exception:
+        img = Image.frombytes("RGB", (bitmap.width, bitmap.height), bitmap.buffer)
+    return normalize(img)
+
+
+def load_documents(path: str, pdf_trim: bool = True) -> List[Tuple[str, Image.Image]]:
+    """
+    载入一个文件，返回 [(子标签, 图片)] 。
+    图片返回 1 张；PDF 一页一条；不支持的格式抛 RuntimeError。
+    """
+    ext = os.path.splitext(path)[1].lower()
+
+    if ext in PDF_EXTS:
+        pages = render_pdf_pages(path, do_trim=pdf_trim)
+        if not pages:
+            raise RuntimeError("这个 PDF 没有可用的页面")
+        return [(f"第{i + 1}页" if len(pages) > 1 else "", im) for i, im in enumerate(pages)]
+
+    if ext in IMG_EXTS:
+        return [("", load_image(path))]
+
+    if ext == ".ofd":
+        raise RuntimeError(
+            "暂不支持 OFD。请在电子税务局重新下载为 PDF（选「PDF 格式下载」），或先用 OFD 阅读器另存为 PDF。"
+        )
+
+    raise RuntimeError(f"不支持的格式：{ext or '未知'}")
 
 
 def source_dpi(img: Image.Image, fallback: float = 300.0) -> float:
