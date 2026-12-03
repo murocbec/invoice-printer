@@ -75,7 +75,7 @@ class App:
         self.margin_var = tk.StringVar(value="12")
         self.gutter_var = tk.StringVar(value="6")
         self.per_page_var = tk.StringVar(value="2 张（上下）")
-        self.upscale_var = tk.BooleanVar(value=False)
+        self.fit_mode_var = tk.StringVar(value=core.FIT_FILL)
         self.cutline_var = tk.BooleanVar(value=False)
         self.dpi_var = tk.IntVar(value=300)
         self.printer_var = tk.StringVar(value=printer.default_printer() or "（未检测到打印机）")
@@ -141,14 +141,17 @@ class App:
         sb.grid(row=0, column=1, sticky="ns")
         self.listbox.configure(yscrollcommand=sb.set)
 
-        opts = ttk.Frame(left)
-        opts.grid(row=2, column=0, sticky="w", pady=(8, 0))
-        ttk.Checkbutton(opts, text="允许放大填满格子（可能变模糊）",
-                        variable=self.upscale_var,
+        opts = ttk.LabelFrame(left, text="缩放方式", padding=(10, 4, 10, 8))
+        opts.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        ttk.Radiobutton(opts, text="填满半页（推荐）", value=core.FIT_FILL,
+                        variable=self.fit_mode_var,
                         command=self.schedule_preview).grid(row=0, column=0, sticky="w")
+        ttk.Radiobutton(opts, text="按原尺寸，不放大", value=core.FIT_NATIVE,
+                        variable=self.fit_mode_var,
+                        command=self.schedule_preview).grid(row=1, column=0, sticky="w", pady=(2, 0))
         ttk.Checkbutton(opts, text="打印裁切线",
                         variable=self.cutline_var,
-                        command=self.schedule_preview).grid(row=1, column=0, sticky="w", pady=(2, 0))
+                        command=self.schedule_preview).grid(row=2, column=0, sticky="w", pady=(6, 0))
 
         # ---- 右侧预览 ----
         right = ttk.Frame(root, padding=(6, 0, 12, 0))
@@ -214,7 +217,7 @@ class App:
             gutter_mm=max(0.0, gutter),
             per_page=1 if self.per_page_var.get().startswith("1") else 2,
             dpi=dpi,
-            allow_upscale=bool(self.upscale_var.get()),
+            fit_mode=self.fit_mode_var.get() or core.FIT_FILL,
             cut_line=bool(self.cutline_var.get()),
         )
 
@@ -318,18 +321,32 @@ class App:
 
     def _update_quality_hint(self):
         try:
-            dpis = core.effective_dpis(self.images, self._layout(300))
+            lay = self._layout(300)
+            dpis = core.effective_dpis(self.images, lay)
+            widths = [core.printed_width_mm(im, lay) for im in self.images]
         except Exception:
             return
-        worst = min(dpis) if dpis else 0
-        if worst >= 240:
-            self.status_var.set(f"{len(self.images)} 张 / {self._page_count()} 页 · 清晰度良好（最低 {worst:.0f} dpi）")
-        elif worst >= 150:
-            self.status_var.set(f"{len(self.images)} 张 / {self._page_count()} 页 · 可以接受（最低 {worst:.0f} dpi）")
+        if not dpis:
+            return
+
+        worst = min(dpis)
+        wmin, wmax = min(widths), max(widths)
+        if wmax - wmin < 0.5:
+            size_txt = f"每张宽 {wmin / 10:.1f}cm"
         else:
-            self.status_var.set(
-                f"{len(self.images)} 张 / {self._page_count()} 页 · 有图片被放大，打印会偏模糊（最低 {worst:.0f} dpi）"
-            )
+            size_txt = f"每张宽 {wmin / 10:.1f}–{wmax / 10:.1f}cm"
+
+        if worst >= 240:
+            level = "清晰"
+        elif worst >= 150:
+            level = "尚可"
+        else:
+            level = "偏软，凑近看会糊"
+
+        self.status_var.set(
+            f"{len(self.images)} 张 / {self._page_count()} 页 · {size_txt} · "
+            f"最低 {worst:.0f}dpi（{level}）"
+        )
 
     def goto_page(self, delta: int):
         if not self.images:
